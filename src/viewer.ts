@@ -1,10 +1,30 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { TextLayer } from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy, PageViewport } from 'pdfjs-dist';
-import { EventBus, PDFLinkService, PDFFindController } from 'pdfjs-dist/web/pdf_viewer.mjs';
-import 'pdfjs-dist/web/pdf_viewer.css';
+import type { EventBus, PDFFindController } from 'pdfjs-dist/web/pdf_viewer.mjs';
 import { ubicarFragmento, type ItemTexto } from './citas.ts';
+import { prepararCargaPdf, RANGE_CHUNK_SIZE } from './range-transport.ts';
 import { isPageInViewport } from './viewport.ts';
+
+// Macrotarea de 0 ms (evita el recorte de 4 ms de setTimeout anidado y también
+// corre en pestañas ocultas o headless, a diferencia de requestAnimationFrame).
+const colaCeder: Array<() => void> = [];
+let canalCeder: MessageChannel | null = null;
+function cederHilo(fn: () => void) {
+  if (typeof MessageChannel === 'undefined') {
+    setTimeout(fn, 0);
+    return;
+  }
+  if (!canalCeder) {
+    canalCeder = new MessageChannel();
+    canalCeder.port1.onmessage = () => {
+      const next = colaCeder.shift();
+      next?.();
+    };
+  }
+  colaCeder.push(fn);
+  canalCeder.port2.postMessage(null);
+}
 
 const pdfjsBase = `/pdfjs/${pdfjsLib.version}/`;
 pdfjsLib.GlobalWorkerOptions.workerSrc = `${pdfjsBase}pdf.worker.min.mjs`;
@@ -35,7 +55,7 @@ interface PageCache {
   textLayer: HTMLDivElement;
   capaCitas: HTMLDivElement;
   // Ítems de texto de la página alineados con los textDivs del TextLayer.
-  textoPagina: { items: ItemTexto[]; divs: Node[] } | null;
+  textoPagina: { items: ItemTexto[]; divs: Node[]; strs: string[] } | null;
   renderTask: { cancel: () => void } | null;
   highlighter: TextHighlighter | null;
 }
@@ -192,22 +212,57 @@ class TextHighlighter {
 let pdfDoc: PDFDocumentProxy | null = null;
 // Carga en curso o documento abierto; se destruye al abrir otro.
 let tarea: pdfjsLib.PDFDocumentLoadingTask | null = null;
+let cargaAbort: AbortController | null = null;
 let carga = 0;
 let containerEl: HTMLElement;
 let observer: IntersectionObserver;
 let onStateChange: (s: ViewerState) => void;
 
-// Bus de la barra de búsqueda (search.ts). Cada documento tiene su propio bus
-// y su PDFFindController; pdf.js no permite destruir un find controller, así
-// que al descartar el documento se corta el reenvío entre los dos buses y una
-// búsqueda vieja a medias no puede tocar los resultados del nuevo.
-export let eventBus: EventBus;
+type BusListener = (evt: any) => void;
+
+class SimpleEventBus {
+  private listeners = new Map<string, Set<BusListener>>();
+
+  on(name: string, fn: BusListener, opts?: { signal?: AbortSignal }) {
+    if (opts?.signal?.aborted) return;
+    let set = this.listeners.get(name);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(name, set);
+    }
+    set.add(fn);
+    opts?.signal?.addEventListener('abort', () => set?.delete(fn), { once: true });
+  }
+
+  dispatch(name: string, evt: any) {
+    const set = this.listeners.get(name);
+    if (!set) return;
+    for (const fn of [...set]) fn(evt);
+  }
+}
+
+// Bus de la barra de búsqueda (search.ts). El módulo pesado de búsqueda de
+// pdf.js (`pdf_viewer.mjs`, ~300 KB) se carga bajo demanda al abrir Ctrl+F.
+export const eventBus = new SimpleEventBus();
 interface Busqueda {
   bus: EventBus;
   fc: PDFFindController;
   corte: AbortController;
 }
 let busqueda: Busqueda | null = null;
+let busquedaPromesa: Promise<Busqueda | null> | null = null;
+let pdfViewerModPromise: Promise<typeof import('pdfjs-dist/web/pdf_viewer.mjs')> | null = null;
+
+function cargarModuloBusqueda() {
+  pdfViewerModPromise ??= import('pdfjs-dist/web/pdf_viewer.mjs');
+  return pdfViewerModPromise;
+}
+
+/** Pre-carga el módulo de búsqueda cuando el usuario abre la barra (Ctrl+F). */
+export function prepararBusqueda() {
+  void cargarModuloBusqueda();
+  if (pdfDoc && !busqueda) void asegurarBusqueda(pdfDoc);
+}
 
 const state: ViewerState = {
   totalPages: 0,
@@ -236,7 +291,13 @@ export function initViewer(container: HTMLElement, onChange: (s: ViewerState) =>
   containerEl = container;
   onStateChange = onChange;
 
-  eventBus = new EventBus();
+  eventBus.on('find', (evt: { query?: string }) => {
+    if (busqueda || !pdfDoc || !evt?.query) return;
+    const doc = pdfDoc;
+    void asegurarBusqueda(doc).then((b) => {
+      if (b && pdfDoc === doc) b.bus.dispatch('find', evt);
+    });
+  });
 
   observer = new IntersectionObserver(handleIntersection, {
     root: null,
@@ -281,32 +342,45 @@ export async function loadDocument(url: URL, pagina: number, alAbrir?: () => voi
   paginaInicial = enPagina ? pagina : 1;
   setState({ totalPages: 0, currentPage: 1, scale: 1, fitMode: 'width', spreadMode: false, loading: true });
 
-  const task = pdfjsLib.getDocument({
-    url: url.toString(),
-    cMapUrl: `${pdfjsBase}cmaps/`,
-    cMapPacked: true,
-    standardFontDataUrl: `${pdfjsBase}standard_fonts/`,
-    // Ningún PDF de la biblioteca usa formularios XFA; apagarlo quita superficie de ataque.
-    enableXfa: false,
-    useSystemFonts: true,
-    useWorkerFetch: true,
-    wasmUrl: `${pdfjsBase}wasm/`,
-    // Abrir en una página (una cita, ?page=) pide solo los rangos que esa página
-    // necesita: el stream completo toma el candado de la caché HTTP de Chrome y
-    // los rangos esperan a que baje el archivo entero. Leer desde el principio
-    // (biblioteca) conserva el stream y la descarga de fondo para el scroll.
-    disableStream: enPagina,
-    disableAutoFetch: enPagina,
-    rangeChunkSize: enPagina ? 262144 : undefined,
-    worker: worker ?? undefined,
-  });
-  tarea = task;
+  const abort = new AbortController();
+  cargaAbort = abort;
 
   try {
+    // Arranca la petición Range (primer bloque + cola XRef) en paralelo con la
+    // descarga/compilación del worker de PDF.js y evita el stream 200 que toma
+    // el candado de la caché HTTP de Chrome en PDFs grandes.
+    const fuente = await prepararCargaPdf(
+      url.toString(),
+      pdfjsLib.PDFDataRangeTransport,
+      abort.signal,
+    );
+    if (id !== carga) return;
+
+    const baseOpts = {
+      cMapUrl: `${pdfjsBase}cmaps/`,
+      cMapPacked: true,
+      standardFontDataUrl: `${pdfjsBase}standard_fonts/`,
+      // Ningún PDF de la biblioteca usa formularios XFA; apagarlo quita superficie de ataque.
+      enableXfa: false,
+      useSystemFonts: true,
+      useWorkerFetch: true,
+      wasmUrl: `${pdfjsBase}wasm/`,
+      disableStream: true,
+      disableAutoFetch: true,
+      rangeChunkSize: RANGE_CHUNK_SIZE,
+      worker: worker ?? undefined,
+    };
+
+    const task = pdfjsLib.getDocument(
+      fuente.kind === 'data'
+        ? { ...baseOpts, data: fuente.data }
+        : { ...baseOpts, range: fuente.transport, length: fuente.length },
+    );
+    tarea = task;
+
     const doc = await task.promise;
     if (id !== carga) return;
     pdfDoc = doc;
-    busqueda = crearBusqueda(doc);
     alAbrir?.();
 
     setState({ totalPages: doc.numPages, currentPage: 1, loading: false });
@@ -317,43 +391,69 @@ export async function loadDocument(url: URL, pagina: number, alAbrir?: () => voi
   }
 }
 
-function crearBusqueda(doc: PDFDocumentProxy): Busqueda {
-  const bus = new EventBus();
-  const linkService = new PDFLinkService({ eventBus: bus });
-  // PDFLinkService.pagesCount uses pdfDocument.pagesMapper (internal viewer API,
-  // not on PDFDocumentProxy). PDFLinkService.page needs pdfViewer.currentPageNumber.
-  // Neither is set up in our custom viewer — override both on the instance so
-  // PDFFindController can iterate pages and navigate to matches.
-  Object.defineProperty(linkService, 'pagesCount', {
-    get: () => doc.numPages,
-    configurable: true,
-  });
-  Object.defineProperty(linkService, 'page', {
-    get: () => (pdfDoc === doc ? state.currentPage : 1),
-    set: (n: number) => {
-      if (pdfDoc !== doc) return;
-      const clamped = Math.max(1, Math.min(state.totalPages, n));
-      state.currentPage = clamped;
-      scrollPageIntoViewIfNeeded(clamped);
-      onStateChange({ ...state });
-    },
-    configurable: true,
-  });
-  linkService.setDocument(doc);
-  const fc = new PDFFindController({ eventBus: bus, linkService });
-  fc.setDocument(doc);
+async function asegurarBusqueda(doc: PDFDocumentProxy): Promise<Busqueda | null> {
+  if (busqueda && pdfDoc === doc) return busqueda;
+  if (busquedaPromesa) return busquedaPromesa;
 
-  const corte = new AbortController();
-  const { signal } = corte;
-  eventBus.on('find', (evt: object) => bus.dispatch('find', evt), { signal });
-  for (const nombre of ['updatefindmatchescount', 'updatefindcontrolstate']) {
-    bus.on(nombre, (evt: object) => eventBus.dispatch(nombre, evt), { signal });
-  }
-  return { bus, fc, corte };
+  busquedaPromesa = (async () => {
+    const { EventBus, PDFLinkService, PDFFindController } = await cargarModuloBusqueda();
+    if (pdfDoc !== doc) return null;
+
+    const bus = new EventBus();
+    const linkService = new PDFLinkService({ eventBus: bus });
+    // PDFLinkService.pagesCount uses pdfDocument.pagesMapper (internal viewer API,
+    // not on PDFDocumentProxy). PDFLinkService.page needs pdfViewer.currentPageNumber.
+    // Neither is set up in our custom viewer — override both on the instance so
+    // PDFFindController can iterate pages and navigate to matches.
+    Object.defineProperty(linkService, 'pagesCount', {
+      get: () => doc.numPages,
+      configurable: true,
+    });
+    Object.defineProperty(linkService, 'page', {
+      get: () => (pdfDoc === doc ? state.currentPage : 1),
+      set: (n: number) => {
+        if (pdfDoc !== doc) return;
+        const clamped = Math.max(1, Math.min(state.totalPages, n));
+        state.currentPage = clamped;
+        scrollPageIntoViewIfNeeded(clamped);
+        onStateChange({ ...state });
+      },
+      configurable: true,
+    });
+    linkService.setDocument(doc);
+    const fc = new PDFFindController({ eventBus: bus, linkService });
+    fc.setDocument(doc);
+
+    const corte = new AbortController();
+    const { signal } = corte;
+    eventBus.on('find', (evt: object) => bus.dispatch('find', evt), { signal });
+    for (const nombre of ['updatefindmatchescount', 'updatefindcontrolstate']) {
+      bus.on(nombre, (evt: object) => eventBus.dispatch(nombre, evt), { signal });
+    }
+    const nueva: Busqueda = { bus, fc, corte };
+    busqueda = nueva;
+
+    // Enlaza el resaltador a las páginas que ya tenían capa de texto lista.
+    for (const [pageNum, cached] of pageCache.entries()) {
+      if (!cached.highlighter && cached.textoPagina) {
+        const hl = new TextHighlighter(fc, bus, pageNum - 1);
+        hl.setTextMapping(cached.textoPagina.divs, cached.textoPagina.strs);
+        hl.enable();
+        cached.highlighter = hl;
+      }
+    }
+    return nueva;
+  })().finally(() => {
+    busquedaPromesa = null;
+  });
+
+  return busquedaPromesa;
 }
 
 /** Cancela el documento actual y deja el visor vacío, en el ajuste por defecto. */
 function descartarDocumento() {
+  cargaAbort?.abort();
+  cargaAbort = null;
   void tarea?.destroy();
   tarea = null;
   pdfDoc = null;
@@ -362,6 +462,7 @@ function descartarDocumento() {
   // se detiene en la página siguiente en vez de pedirla al documento destruido.
   busqueda?.fc.setDocument(null as unknown as PDFDocumentProxy);
   busqueda = null;
+  busquedaPromesa = null;
   placeholdersListos = false;
   rerenderVersion++;
   observer.disconnect();
@@ -546,8 +647,7 @@ async function renderPage(pageNum: number, placeholder: HTMLElement, alPintarCan
   if (pageCache.has(pageNum)) return;
 
   const doc = pdfDoc;
-  const { fc, bus } = busqueda ?? {};
-  if (!doc || !fc || !bus) return;
+  if (!doc) return;
   const page = await doc.getPage(pageNum).catch(() => null);
   if (!page) return;
   // El observer y renderVisiblePlaceholders pueden pedir la misma página a la vez.
@@ -594,7 +694,7 @@ async function renderPage(pageNum: number, placeholder: HTMLElement, alPintarCan
   // El texto se pide después del canvas, no en paralelo: el worker de pdf.js es
   // uno solo y en paralelo retrasa el canvas sin adelantar el texto (medido).
   const task = page.render({ canvas, transform, viewport });
-  task.onContinue = (cont: () => void) => setTimeout(cont, 0);
+  task.onContinue = cederHilo;
   pageCache.get(pageNum)!.renderTask = task;
   try { await task.promise; } catch { return; }
   if (!isCurrentRender()) return;
@@ -632,17 +732,21 @@ async function renderPage(pageNum: number, placeholder: HTMLElement, alPintarCan
   }
 
   if (!isCurrentRender()) return;
-  pageCache.get(pageNum)!.textoPagina = {
+  const cache = pageCache.get(pageNum);
+  if (!cache) return;
+  cache.textoPagina = {
     // Mismo filtro que TextLayer: solo los ítems con `str` tienen textDiv.
     items: textContent.items.flatMap(i => ('str' in i ? [{ str: i.str, hasEOL: i.hasEOL }] : [])),
     divs: tl.textDivs,
+    strs: tl.textContentItemsStr,
   };
   pintarCitas(pageNum);
-  const hl = new TextHighlighter(fc, bus, pageNum - 1);
-  hl.setTextMapping(tl.textDivs, tl.textContentItemsStr);
-  hl.enable();
-  const cache = pageCache.get(pageNum);
-  if (cache) cache.highlighter = hl;
+  if (busqueda && pdfDoc === doc) {
+    const hl = new TextHighlighter(busqueda.fc, busqueda.bus, pageNum - 1);
+    hl.setTextMapping(tl.textDivs, tl.textContentItemsStr);
+    hl.enable();
+    cache.highlighter = hl;
+  }
 }
 
 async function cleanupPage(pageNum: number, placeholder: HTMLElement) {

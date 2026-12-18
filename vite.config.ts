@@ -16,7 +16,11 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: (id) => id.includes('pdfjs-dist') ? 'pdfjs' : undefined,
+        manualChunks: (id) => {
+          if (id.includes('pdfjs-dist/web/pdf_viewer')) return 'pdfjs-search';
+          if (id.includes('pdfjs-dist')) return 'pdfjs';
+          return undefined;
+        },
       },
     },
     target: 'es2020',

@@ -8,8 +8,21 @@ import { loadOutline } from './outline.ts';
 import { esOtroDocumento, leerMensajeCitas, paginaValida } from './mensajes.ts';
 import type { ViewerState } from './viewer.ts';
 
-const params = new URLSearchParams(window.location.search);
-// ?tema=zulu pinta el visor con los colores de Zulú (styles.css).
+function leerParametros(): URLSearchParams {
+  const search = new URLSearchParams(window.location.search);
+  const hash = window.location.hash.length > 1
+    ? new URLSearchParams(window.location.hash.slice(1))
+    : null;
+  if (!hash) return search;
+  // Permite abrir con #file=... (comparte clave de caché HTTP del visor entre documentos)
+  // manteniendo ?file=... con prioridad si ambos existen.
+  const merged = new URLSearchParams(hash);
+  for (const [k, v] of search.entries()) merged.set(k, v);
+  return merged;
+}
+
+const params = leerParametros();
+// ?tema=zulu o #tema=zulu pinta el visor con los colores de Zulú (styles.css).
 if (params.get('tema') === 'zulu') document.documentElement.dataset.tema = 'zulu';
 const rawUrl = params.get('file') ?? '';
 const pdfUrl = validatePdfUrl(rawUrl);
