@@ -4,13 +4,9 @@
   Referrer-Policy: no-referrer
   Permissions-Policy: geolocation=(), microphone=(), camera=()
 
-# HTML del visor: caché corta + revalidación en segundo plano para aperturas repetidas
-# instantáneas (sobre todo con #file= donde el fragmento comparte clave de caché).
+# HTML del visor: revalidación inmediata para no servir referencias a hashes de un deploy anterior.
 /
-  Cache-Control: public, max-age=300, stale-while-revalidate=86400
-
-/index.html
-  Cache-Control: public, max-age=300, stale-while-revalidate=86400
+  Cache-Control: public, max-age=0, must-revalidate
 
 # Vite pone un hash en el nombre de cada archivo de /assets: nunca cambian.
 /assets/*

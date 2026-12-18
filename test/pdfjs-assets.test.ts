@@ -21,14 +21,12 @@ test('copia la versión instalada y conserva las versiones y rutas anteriores', 
     mkdirSync(resolve(root, 'public/pdfjs/5.7.284'), { recursive: true });
     writeFileSync(resolve(root, 'public/pdfjs/pdf.worker.min.mjs'), 'worker anterior');
     writeFileSync(resolve(root, 'public/_headers'), '/pdfjs/5.7.284/*\n  Cache-Control: public, max-age=31536000, immutable\n');
-    writeFileSync(resolve(root, 'index.html'), '<link rel="preload" href="/pdfjs/5.7.284/pdf.worker.min.mjs" as="script" crossorigin />\n');
     execFileSync(process.execPath, [resolve(root, 'scripts/copy-pdfjs-assets.mjs')]);
     assert.equal(existsSync(resolve(root, 'public/pdfjs/5.7.284')), true);
     assert.equal(readFileSync(resolve(root, 'public/pdfjs/pdf.worker.min.mjs'), 'utf8'), 'worker anterior');
     assert.equal(readFileSync(resolve(root, 'public/pdfjs/6.0.123/pdf.worker.min.mjs'), 'utf8'), 'worker nuevo');
     for (const name of ['cmaps', 'wasm', 'standard_fonts']) assert.equal(readFileSync(resolve(root, 'public/pdfjs/6.0.123', name, 'recurso'), 'utf8'), name);
     assert.match(readFileSync(resolve(root, 'public/_headers'), 'utf8'), /^\/pdfjs\/6\.0\.123\/\*/);
-    assert.match(readFileSync(resolve(root, 'index.html'), 'utf8'), /\/pdfjs\/6\.0\.123\/pdf\.worker\.min\.mjs/);
   } finally {
     // root proviene de mkdtemp dentro del directorio temporal definido arriba.
     rmSync(root, { recursive: true, force: true });

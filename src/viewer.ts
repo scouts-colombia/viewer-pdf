@@ -3,7 +3,11 @@ import { TextLayer } from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy, PageViewport } from 'pdfjs-dist';
 import type { EventBus, PDFFindController } from 'pdfjs-dist/web/pdf_viewer.mjs';
 import { ubicarFragmento, type ItemTexto } from './citas.ts';
-import { prepararCargaPdf, RANGE_CHUNK_SIZE } from './range-transport.ts';
+import {
+  DEFAULT_RANGE_CHUNK_SIZE,
+  prepararCargaPdf,
+  TARGETED_RANGE_CHUNK_SIZE,
+} from './range-transport.ts';
 import { isPageInViewport } from './viewport.ts';
 
 // Macrotarea de 0 ms (evita el recorte de 4 ms de setTimeout anidado y también
@@ -19,7 +23,12 @@ function cederHilo(fn: () => void) {
     canalCeder = new MessageChannel();
     canalCeder.port1.onmessage = () => {
       const next = colaCeder.shift();
-      next?.();
+      if (!next) return;
+      try {
+        next();
+      } catch (err) {
+        console.error('[viewer] onContinue falló:', err);
+      }
     };
   }
   colaCeder.push(fn);
@@ -251,6 +260,8 @@ interface Busqueda {
 }
 let busqueda: Busqueda | null = null;
 let busquedaPromesa: Promise<Busqueda | null> | null = null;
+let busquedaDoc: PDFDocumentProxy | null = null;
+let findPendiente: { query?: string } | null = null;
 let pdfViewerModPromise: Promise<typeof import('pdfjs-dist/web/pdf_viewer.mjs')> | null = null;
 
 function cargarModuloBusqueda() {
@@ -292,10 +303,20 @@ export function initViewer(container: HTMLElement, onChange: (s: ViewerState) =>
   onStateChange = onChange;
 
   eventBus.on('find', (evt: { query?: string }) => {
-    if (busqueda || !pdfDoc || !evt?.query) return;
+    if (busqueda) return;
+    if (!evt?.query) {
+      // Cerrar o vaciar la búsqueda mientras carga pdfjs-search cancela la búsqueda pendiente.
+      findPendiente = null;
+      return;
+    }
+    if (!pdfDoc) return;
+    findPendiente = evt;
     const doc = pdfDoc;
     void asegurarBusqueda(doc).then((b) => {
-      if (b && pdfDoc === doc) b.bus.dispatch('find', evt);
+      if (!b || pdfDoc !== doc || !findPendiente?.query) return;
+      const pendiente = findPendiente;
+      findPendiente = null;
+      b.bus.dispatch('find', pendiente);
     });
   });
 
@@ -335,7 +356,12 @@ function liberarLejanas() {
  * abre, antes de pintar nada, para que la página que embebe el visor mande las
  * citas en paralelo. Si otra llamada la reemplaza, termina sin error.
  */
-export async function loadDocument(url: URL, pagina: number, alAbrir?: () => void) {
+export async function loadDocument(
+  url: URL,
+  pagina: number,
+  alAbrir?: () => void,
+  alErrorFatal?: (err: Error) => void,
+) {
   const id = ++carga;
   descartarDocumento();
   const enPagina = pagina > 0;
@@ -344,15 +370,29 @@ export async function loadDocument(url: URL, pagina: number, alAbrir?: () => voi
 
   const abort = new AbortController();
   cargaAbort = abort;
+  let abierto = false;
 
   try {
-    // Arranca la petición Range (primer bloque + cola XRef) en paralelo con la
-    // descarga/compilación del worker de PDF.js y evita el stream 200 que toma
-    // el candado de la caché HTTP de Chrome en PDFs grandes.
+    const chunkSize = enPagina ? TARGETED_RANGE_CHUNK_SIZE : DEFAULT_RANGE_CHUNK_SIZE;
+    // Arranca la petición Range (primer bloque + cola XRef alineada) en paralelo con el
+    // worker de PDF.js y evita el stream 200 que bloquea la caché HTTP de Chrome.
     const fuente = await prepararCargaPdf(
       url.toString(),
       pdfjsLib.PDFDataRangeTransport,
       abort.signal,
+      fetch,
+      {
+        chunkSize,
+        onFatalError: (err) => {
+          if (id !== carga) return;
+          // Antes de abrir, `Promise.race([task.promise, fuente.fallo])` propaga el error.
+          // Si ya estaba abierto y falla un rango al hacer scroll, avisa para mostrar error.
+          if (abierto) {
+            descartarDocumento();
+            alErrorFatal?.(err);
+          }
+        },
+      },
     );
     if (id !== carga) return;
 
@@ -366,8 +406,10 @@ export async function loadDocument(url: URL, pagina: number, alAbrir?: () => voi
       useWorkerFetch: true,
       wasmUrl: `${pdfjsBase}wasm/`,
       disableStream: true,
-      disableAutoFetch: true,
-      rangeChunkSize: RANGE_CHUNK_SIZE,
+      // En Biblioteca (desde la pág. 1) conserva la descarga de fondo para scroll fluido;
+      // en citas (?page=N) trae solo los bloques de la página pedida.
+      disableAutoFetch: enPagina,
+      rangeChunkSize: chunkSize,
       worker: worker ?? undefined,
     };
 
@@ -378,8 +420,11 @@ export async function loadDocument(url: URL, pagina: number, alAbrir?: () => voi
     );
     tarea = task;
 
-    const doc = await task.promise;
+    const doc = fuente.kind === 'range'
+      ? await Promise.race([task.promise, fuente.fallo])
+      : await task.promise;
     if (id !== carga) return;
+    abierto = true;
     pdfDoc = doc;
     alAbrir?.();
 
@@ -387,15 +432,19 @@ export async function loadDocument(url: URL, pagina: number, alAbrir?: () => voi
     await buildPlaceholders();
   } catch (err) {
     // Un documento descartado a medio cargar rechaza sus promesas: no es error.
-    if (id === carga) throw err;
+    if (id === carga) {
+      descartarDocumento();
+      throw err;
+    }
   }
 }
 
 async function asegurarBusqueda(doc: PDFDocumentProxy): Promise<Busqueda | null> {
   if (busqueda && pdfDoc === doc) return busqueda;
-  if (busquedaPromesa) return busquedaPromesa;
+  if (busquedaPromesa && busquedaDoc === doc) return busquedaPromesa;
 
-  busquedaPromesa = (async () => {
+  busquedaDoc = doc;
+  const promesa = (async () => {
     const { EventBus, PDFLinkService, PDFFindController } = await cargarModuloBusqueda();
     if (pdfDoc !== doc) return null;
 
@@ -444,10 +493,14 @@ async function asegurarBusqueda(doc: PDFDocumentProxy): Promise<Busqueda | null>
     }
     return nueva;
   })().finally(() => {
-    busquedaPromesa = null;
+    if (busquedaPromesa === promesa) {
+      busquedaPromesa = null;
+      busquedaDoc = null;
+    }
   });
 
-  return busquedaPromesa;
+  busquedaPromesa = promesa;
+  return promesa;
 }
 
 /** Cancela el documento actual y deja el visor vacío, en el ajuste por defecto. */
@@ -463,6 +516,8 @@ function descartarDocumento() {
   busqueda?.fc.setDocument(null as unknown as PDFDocumentProxy);
   busqueda = null;
   busquedaPromesa = null;
+  busquedaDoc = null;
+  findPendiente = null;
   placeholdersListos = false;
   rerenderVersion++;
   observer.disconnect();

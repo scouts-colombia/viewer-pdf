@@ -33,10 +33,3 @@ copy(resolve(pdfjs, 'wasm'), resolve(dest, 'wasm'));
 const headersPath = resolve(root, 'public/_headers');
 const headers = readFileSync(headersPath, 'utf8');
 writeFileSync(headersPath, headers.replace(/^\/pdfjs\/\d[^/]*\/\*$/m, `/pdfjs/${version}/*`));
-
-const indexPath = resolve(root, 'index.html');
-if (existsSync(indexPath)) {
-  const html = readFileSync(indexPath, 'utf8');
-  const updated = html.replace(/\/pdfjs\/\d[^/"']*\//g, `/pdfjs/${version}/`);
-  if (updated !== html) writeFileSync(indexPath, updated);
-}

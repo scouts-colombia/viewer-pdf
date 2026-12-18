@@ -115,7 +115,11 @@ async function abrir(url: URL, pagina: number, alAbrir?: () => void) {
       : url;
 
   try {
-    await loadDocument(loadUrl, pagina, alAbrir);
+    await loadDocument(loadUrl, pagina, alAbrir, (err) => {
+      console.error('[viewer]', err);
+      documentoActual = null;
+      showError('Se interrumpió la descarga del documento. Recarga para intentarlo de nuevo.');
+    });
   } catch (err) {
     console.error('[viewer]', err);
     // Un mensaje posterior con el mismo `file` lo vuelve a intentar.

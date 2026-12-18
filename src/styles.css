@@ -481,6 +481,16 @@ input:focus-visible {
   border-radius: 2px;
 }
 
+/* Canvas auxiliar que PDF.js TextLayer cuelga del body para medir texto. */
+.hiddenCanvasElement {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  display: none;
+}
+
 /* Capa de texto de PDF.js (solo el subconjunto necesario en lugar de los 355 KB de pdf_viewer.css). */
 .textLayer {
   color-scheme: only light;
