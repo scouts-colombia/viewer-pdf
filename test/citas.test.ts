@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { palabrasDePagina, ubicarFragmento, type ItemTexto } from '../src/citas.ts';
+import { palabrasDePagina, ubicarFragmento, type ItemTexto } from '../packages/visor-pdf/src/citas.ts';
 
 const linea = (str: string): ItemTexto => ({ str, hasEOL: true });
 const trozo = (str: string): ItemTexto => ({ str, hasEOL: false });

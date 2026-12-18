@@ -1,0 +1,42 @@
+/* ── Futura Std (solo app standalone viewer.cdnscout.org) ── */
+@font-face {
+  font-family: 'Futura Std';
+  src: url('/fonts/futura-300.woff2') format('woff2');
+  font-weight: 300;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Futura Std';
+  src: url('/fonts/futura-400.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Futura Std';
+  src: url('/fonts/futura-500.woff2') format('woff2');
+  font-weight: 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Futura Std';
+  src: url('/fonts/futura-700.woff2') format('woff2');
+  font-weight: 700;
+  font-display: swap;
+}
+
+html,
+body,
+#visor-root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #d6e8f5;
+}
+
+html[data-tema='zulu'],
+html[data-tema='zulu'] body,
+html[data-tema='zulu'] #visor-root {
+  background: #fff8eb;
+}

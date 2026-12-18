@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { esOtroDocumento, leerMensajeCitas } from '../src/mensajes.ts';
+import { esOtroDocumento, leerMensajeCitas } from '../packages/visor-pdf/src/mensajes.ts';
 
 // Misma forma que validatePdfUrl, sin import.meta.env.
 const validar = (raw: string) => {
