@@ -1,4 +1,4 @@
-import { eventBus } from './viewer.ts';
+import { eventBus, prepararBusqueda } from './viewer.ts';
 
 let active = false;
 let currentQuery = '';
@@ -68,6 +68,7 @@ function dispatchFind(type: string, findNext = true) {
 
 export function openSearch(panelEl: HTMLElement, inputEl: HTMLInputElement) {
   active = true;
+  prepararBusqueda();
   panelEl.classList.add('search-open');
   inputEl.focus();
   inputEl.select();

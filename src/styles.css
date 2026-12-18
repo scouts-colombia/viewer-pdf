@@ -481,6 +481,99 @@ input:focus-visible {
   border-radius: 2px;
 }
 
+/* Canvas auxiliar que PDF.js TextLayer cuelga del body para medir texto. */
+.hiddenCanvasElement {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+/* Capa de texto de PDF.js (solo el subconjunto necesario en lugar de los 355 KB de pdf_viewer.css). */
+.textLayer {
+  color-scheme: only light;
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.textLayer.highlighting {
+  touch-action: none;
+}
+.textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.textLayer .markedContent {
+  display: contents;
+}
+.textLayer span[role="img"] {
+  user-select: none;
+  cursor: default;
+}
+.textLayer .highlight {
+  margin: -1px;
+  padding: 1px;
+  border-radius: 4px;
+}
+.appended:is(.textLayer .highlight) {
+  position: initial;
+}
+.begin:is(.textLayer .highlight) {
+  border-radius: 4px 0 0 4px;
+}
+.end:is(.textLayer .highlight) {
+  border-radius: 0 4px 4px 0;
+}
+.middle:is(.textLayer .highlight) {
+  border-radius: 0;
+}
+.selected:is(.textLayer .highlight) {
+  scroll-margin-top: 50px;
+}
+.textLayer ::selection {
+  background: color-mix(in srgb, AccentColor, transparent 75%);
+}
+.textLayer br::selection {
+  background: transparent;
+}
+.textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+}
+.textLayer.selecting .endOfContent {
+  top: 0;
+}
+
 /* textLayer override for highlights — override pdfjs default purple/green */
 :is(.textLayer .highlight,
     .textLayer .highlight.begin,
