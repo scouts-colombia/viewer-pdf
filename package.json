@@ -4,11 +4,12 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "build:pkg": "pnpm --filter @scouts-colombia/visor-pdf build",
+    "pack:pkg": "pnpm --filter @scouts-colombia/visor-pdf build && pnpm --filter @scouts-colombia/visor-pdf pack --pack-destination ../..",
     "predev": "node scripts/copy-pdfjs-assets.mjs",
     "dev": "vite",
-    "build": "node scripts/copy-pdfjs-assets.mjs && tsc && vite build",
+    "build": "pnpm build:pkg && node scripts/copy-pdfjs-assets.mjs && tsc && vite build",
     "preview": "vite preview",
-    "postinstall": "node scripts/copy-pdfjs-assets.mjs",
     "test": "node --test test/*.test.ts"
   },
   "devDependencies": {
@@ -16,6 +17,8 @@
     "vite": "^8.0.12"
   },
   "dependencies": {
-    "pdfjs-dist": "^5.7.284"
-  }
+    "@scouts-colombia/visor-pdf": "workspace:*",
+    "pdfjs-dist": "6.5.438"
+  },
+  "packageManager": "pnpm@11.5.1"
 }

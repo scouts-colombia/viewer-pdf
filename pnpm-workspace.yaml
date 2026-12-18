@@ -1,0 +1,6 @@
+packages:
+  - 'packages/*'
+
+# Cuarentena de 3 días (4320 min) antes de aceptar versiones recién publicadas en npm.
+minimumReleaseAge: 4320
+minimumReleaseAgeStrict: true

@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_RANGE_CHUNK_SIZE,
+  DIRECT_FETCH_MAX_BYTES,
   parseContentRange,
   prepararCargaPdf,
+  shouldUseDirectFetch,
   TARGETED_RANGE_CHUNK_SIZE,
-} from '../src/range-transport.ts';
+} from '../packages/visor-pdf/src/range-transport.ts';
 
 class FakeRangeTransport {
   length: number;
@@ -423,4 +425,97 @@ test('respuesta 206 truncada se rechaza al validar longitud', async () => {
     ),
     /Longitud de bloque inicial inesperada/,
   );
+});
+
+test('PDF pequeño (<= 3 MiB) con fileSizeBytes usa GET directo en un solo viaje', async () => {
+  assert.equal(shouldUseDirectFetch(DIRECT_FETCH_MAX_BYTES, false), true);
+  assert.equal(shouldUseDirectFetch(DIRECT_FETCH_MAX_BYTES + 1, false), false);
+  assert.equal(shouldUseDirectFetch(500_000, true), false);
+
+  const bytes = makeFakePdf(2048);
+  const ranges: Array<string | null> = [];
+  const fakeFetch = async (_url: string, init?: RequestInit) => {
+    ranges.push((init?.headers as Record<string, string> | undefined)?.Range ?? null);
+    return new Response(bytes, { status: 200 });
+  };
+
+  const res = await prepararCargaPdf(
+    'https://cdnscout.org/pequeno-conocido.pdf',
+    FakeRangeTransport as never,
+    new AbortController().signal,
+    fakeFetch,
+    { fileSizeBytes: 2048 },
+  );
+  assert.equal(res.kind, 'data');
+  if (res.kind === 'data') assert.equal(res.data.byteLength, 2048);
+  assert.deepEqual(ranges, [null]);
+});
+
+test('ETag distinto en rango intermedio aborta con error fatal para no mezclar versiones', async () => {
+  const total = 4_000_000;
+  const full = makeFakePdf(total);
+  const fatales: Error[] = [];
+  const fakeFetch = async (_url: string, init?: RequestInit) => {
+    const range = (init?.headers as Record<string, string>).Range;
+    const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+    const start = Number(m[1]);
+    const end = Math.min(Number(m[2]), total - 1);
+    return new Response(full.subarray(start, end + 1), {
+      status: 206,
+      headers: {
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        ETag: start === 0 ? '"v1"' : '"v2"',
+      },
+    });
+  };
+
+  const res = await prepararCargaPdf(
+    'https://cdnscout.org/etag.pdf',
+    FakeRangeTransport as never,
+    new AbortController().signal,
+    fakeFetch,
+    { retryBaseMs: 0, onFatalError: (e) => fatales.push(e) },
+  );
+  assert.equal(res.kind, 'range');
+  if (res.kind === 'range') {
+    const tr = res.transport as unknown as FakeRangeTransport;
+    tr.requestDataRange(1_048_576, 2_097_152);
+    await assert.rejects(res.fallo, /ETag/);
+    assert.equal(fatales.length, 1);
+  }
+});
+
+test('respuesta 200 inesperada que supera maxFullFallbackBytes se rechaza sin llenar RAM', async () => {
+  const total = 4_000_000;
+  const full = makeFakePdf(total);
+  const fakeFetch = async (_url: string, init?: RequestInit) => {
+    const range = (init?.headers as Record<string, string>).Range;
+    const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+    const start = Number(m[1]);
+    const end = Math.min(Number(m[2]), total - 1);
+    if (start === 0) {
+      return new Response(full.subarray(0, end + 1), {
+        status: 206,
+        headers: { 'Content-Range': `bytes 0-${end}/${total}` },
+      });
+    }
+    return new Response(full, {
+      status: 200,
+      headers: { 'Content-Length': String(total) },
+    });
+  };
+
+  const res = await prepararCargaPdf(
+    'https://cdnscout.org/enorme200.pdf',
+    FakeRangeTransport as never,
+    new AbortController().signal,
+    fakeFetch,
+    { retryBaseMs: 0, maxFullFallbackBytes: 2_000_000 },
+  );
+  assert.equal(res.kind, 'range');
+  if (res.kind === 'range') {
+    const tr = res.transport as unknown as FakeRangeTransport;
+    tr.requestDataRange(1_048_576, 2_097_152);
+    await assert.rejects(res.fallo, /demasiado grande/);
+  }
 });

@@ -17,5 +17,5 @@
   Cache-Control: public, max-age=31536000, immutable
 
 # El script de copia actualiza la versión desde pdfjs-dist/package.json.
-/pdfjs/5.7.284/*
+/pdfjs/6.5.438/*
   Cache-Control: public, max-age=31536000, immutable

@@ -1,0 +1,34 @@
+{
+  "name": "@scouts-colombia/visor-pdf",
+  "version": "1.0.0",
+  "description": "Visor PDF compartido de la Asociación Scouts de Colombia (web, viewer.cdnscout.org y Zulú)",
+  "type": "module",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./styles.css": "./dist/styles.css",
+    "./copy-assets": {
+      "types": "./scripts/copy-assets.d.ts",
+      "import": "./scripts/copy-assets.mjs"
+    }
+  },
+  "bin": {
+    "visor-pdf-copy-assets": "./scripts/copy-assets-cli.mjs"
+  },
+  "files": [
+    "dist",
+    "scripts"
+  ],
+  "scripts": {
+    "build": "vite build && tsc -p tsconfig.build.json",
+    "check": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "pdfjs-dist": "6.5.438"
+  }
+}
