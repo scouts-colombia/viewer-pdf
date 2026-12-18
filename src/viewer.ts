@@ -265,14 +265,22 @@ let findPendiente: { query?: string } | null = null;
 let pdfViewerModPromise: Promise<typeof import('pdfjs-dist/web/pdf_viewer.mjs')> | null = null;
 
 function cargarModuloBusqueda() {
-  pdfViewerModPromise ??= import('pdfjs-dist/web/pdf_viewer.mjs');
+  if (!pdfViewerModPromise) {
+    pdfViewerModPromise = import('pdfjs-dist/web/pdf_viewer.mjs').catch((err) => {
+      // Si el chunk falló (p. ej. corte de red o deploy reciente), permite reintentar.
+      pdfViewerModPromise = null;
+      throw err;
+    });
+  }
   return pdfViewerModPromise;
 }
 
 /** Pre-carga el módulo de búsqueda cuando el usuario abre la barra (Ctrl+F). */
 export function prepararBusqueda() {
-  void cargarModuloBusqueda();
-  if (pdfDoc && !busqueda) void asegurarBusqueda(pdfDoc);
+  cargarModuloBusqueda().catch((err) => console.error('[viewer] búsqueda:', err));
+  if (pdfDoc && !busqueda) {
+    asegurarBusqueda(pdfDoc).catch((err) => console.error('[viewer] búsqueda:', err));
+  }
 }
 
 const state: ViewerState = {
@@ -312,12 +320,14 @@ export function initViewer(container: HTMLElement, onChange: (s: ViewerState) =>
     if (!pdfDoc) return;
     findPendiente = evt;
     const doc = pdfDoc;
-    void asegurarBusqueda(doc).then((b) => {
-      if (!b || pdfDoc !== doc || !findPendiente?.query) return;
-      const pendiente = findPendiente;
-      findPendiente = null;
-      b.bus.dispatch('find', pendiente);
-    });
+    void asegurarBusqueda(doc)
+      .then((b) => {
+        if (!b || pdfDoc !== doc || !findPendiente?.query) return;
+        const pendiente = findPendiente;
+        findPendiente = null;
+        b.bus.dispatch('find', pendiente);
+      })
+      .catch((err) => console.error('[viewer] búsqueda:', err));
   });
 
   observer = new IntersectionObserver(handleIntersection, {
@@ -371,6 +381,7 @@ export async function loadDocument(
   const abort = new AbortController();
   cargaAbort = abort;
   let abierto = false;
+  let errorFatalAntesDeAbrir: Error | null = null;
 
   try {
     const chunkSize = enPagina ? TARGETED_RANGE_CHUNK_SIZE : DEFAULT_RANGE_CHUNK_SIZE;
@@ -385,11 +396,11 @@ export async function loadDocument(
         chunkSize,
         onFatalError: (err) => {
           if (id !== carga) return;
-          // Antes de abrir, `Promise.race([task.promise, fuente.fallo])` propaga el error.
-          // Si ya estaba abierto y falla un rango al hacer scroll, avisa para mostrar error.
           if (abierto) {
             descartarDocumento();
             alErrorFatal?.(err);
+          } else {
+            errorFatalAntesDeAbrir = err;
           }
         },
       },
@@ -424,6 +435,7 @@ export async function loadDocument(
       ? await Promise.race([task.promise, fuente.fallo])
       : await task.promise;
     if (id !== carga) return;
+    if (errorFatalAntesDeAbrir) throw errorFatalAntesDeAbrir;
     abierto = true;
     pdfDoc = doc;
     alAbrir?.();

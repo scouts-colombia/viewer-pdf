@@ -150,14 +150,87 @@ test('solapamiento parcial reutiliza los bytes existentes y pide solo el hueco f
   assert.equal(res.kind, 'range');
   if (res.kind === 'range') {
     const tr = res.transport as unknown as FakeRangeTransport;
-    // Pide [1_000_000, 2_200_000): cruza el final de head (1_048_576) y el inicio de tail (2_097_152).
-    tr.requestDataRange(1_000_000, 2_200_000);
+    // Pide [1_500_000, 2_200_000): cruza el inicio de tail (2_097_152).
+    tr.requestDataRange(1_500_000, 2_200_000);
     await new Promise((r) => setTimeout(r, 15));
-    // Solo debe haber pedido el hueco exacto [1048576, 2097151].
+    // Solo debe haber pedido el hueco exacto [1500000, 2097151] y reutilizar la cola.
     assert.equal(calls.length, 3);
-    assert.equal(calls[2], 'bytes=1048576-2097151');
+    assert.equal(calls[2], 'bytes=1500000-2097151');
     assert.equal(tr.received.length, 1);
-    assert.deepEqual(tr.received[0].bytes, full.subarray(1_000_000, 2_200_000));
+    assert.deepEqual(tr.received[0].bytes, full.subarray(1_500_000, 2_200_000));
+  }
+});
+
+test('primer bloque 206 más corto que chunkSize se completa sin corromper al transferir buffers', async () => {
+  const total = 2_500_000;
+  const full = makeFakePdf(total);
+  const calls: string[] = [];
+  const fakeFetch = async (_url: string, init?: RequestInit) => {
+    const range = (init?.headers as Record<string, string>).Range;
+    calls.push(range);
+    const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+    const start = Number(m[1]);
+    // Simula servidor que recorta la primera petición a 64 KiB (permitido por RFC 9110).
+    const end = start === 0 ? 65_535 : Math.min(Number(m[2]), total - 1);
+    return new Response(full.subarray(start, end + 1), {
+      status: 206,
+      headers: { 'Content-Range': `bytes ${start}-${end}/${total}` },
+    });
+  };
+
+  const res = await prepararCargaPdf(
+    'https://cdnscout.org/corto206.pdf',
+    FakeRangeTransport as never,
+    new AbortController().signal,
+    fakeFetch,
+    { chunkSize: DEFAULT_RANGE_CHUNK_SIZE, retryBaseMs: 0 },
+  );
+  assert.equal(res.kind, 'range');
+  if (res.kind === 'range') {
+    const tr = res.transport as unknown as FakeRangeTransport;
+    // Como el primer bloque fue más corto que chunkSize, initialData debe ser null.
+    assert.equal(tr.initialData, null);
+    tr.requestDataRange(0, DEFAULT_RANGE_CHUNK_SIZE);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(tr.received.length, 1);
+    assert.deepEqual(tr.received[0].bytes, full.subarray(0, DEFAULT_RANGE_CHUNK_SIZE));
+  }
+});
+
+test('transferir (detach) el buffer entregado a onDataRange no corrompe lecturas posteriores de la cola', async () => {
+  const total = 3_539_583;
+  const full = makeFakePdf(total);
+  const fakeFetch = async (_url: string, init?: RequestInit) => {
+    const range = (init?.headers as Record<string, string>).Range;
+    const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+    const start = Number(m[1]);
+    const end = Math.min(Number(m[2]), total - 1);
+    return new Response(full.subarray(start, end + 1), {
+      status: 206,
+      headers: { 'Content-Range': `bytes ${start}-${end}/${total}` },
+    });
+  };
+
+  const res = await prepararCargaPdf(
+    'https://cdnscout.org/detach.pdf',
+    FakeRangeTransport as never,
+    new AbortController().signal,
+    fakeFetch,
+    { chunkSize: DEFAULT_RANGE_CHUNK_SIZE, retryBaseMs: 0 },
+  );
+  assert.equal(res.kind, 'range');
+  if (res.kind === 'range') {
+    const tr = res.transport as unknown as FakeRangeTransport;
+    tr.requestDataRange(2_097_152, 3_145_728);
+    await new Promise((r) => setTimeout(r, 15));
+    // Simula el detach que hace PDF.js al transferir el ArrayBuffer al worker.
+    structuredClone(tr.received[0].bytes, { transfer: [tr.received[0].bytes.buffer] });
+    assert.equal(tr.received[0].bytes.byteLength, 0);
+
+    // La segunda lectura sobre la cola sigue íntegra.
+    tr.requestDataRange(3_145_728, total);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(tr.received[1].bytes, full.subarray(3_145_728, total));
   }
 });
 

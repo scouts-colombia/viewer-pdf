@@ -29,6 +29,9 @@ interface Span {
   start: number;
   end: number; // exclusive
   promise: Promise<Uint8Array>;
+  /** Si es `true`, se mantiene tras resolver (cola XRef pre-descargada) hasta consumirse. */
+  retain: boolean;
+  consumedBytes: number;
 }
 
 export type CargaPdf =
@@ -85,8 +88,10 @@ function esperar(ms: number, signal: AbortSignal): Promise<void> {
  *   entrega `data` directo.
  * - Si el archivo es más grande, pre-descarga en paralelo la cola alineada al tamaño de
  *   bloque (donde vive la tabla XRef) o el resto del archivo si pesa <= 2 * chunkSize,
- *   y entrega un `PDFDataRangeTransport` que reutiliza tramos parciales o completos ya
- *   pedidos sin duplicar descargas.
+ *   y entrega un `PDFDataRangeTransport` que reutiliza la cola y coalescea peticiones en
+ *   vuelo sin retener indefinidamente los bloques ya entregados a PDF.js.
+ * - Entrega siempre copias independientes cuando lee de un tramo retenido (`tail` o
+ *   `fullFileCache`), porque PDF.js transfiere (`detach`) el `ArrayBuffer` al worker.
  * - Si falla un rango intermedio tras reintentos, propaga el error vía `fallo` y
  *   `onFatalError` para que el visor nunca quede cargando indefinidamente.
  */
@@ -150,12 +155,28 @@ export async function prepararCargaPdf(
 
   // Caché de cuerpo completo si el servidor respondiera 200 a un rango intermedio.
   let fullFileCache: Uint8Array | null = null;
-  const spans: Span[] = [
-    { start: 0, end: headBytes.byteLength, promise: Promise.resolve(headBytes) },
-  ];
+  // Solo guarda la cola pre-descargada (hasta consumirse) y rangos actualmente en vuelo.
+  // No retiene `headBytes` (PDF.js transfiere/vacía su ArrayBuffer al recibir `initialData`)
+  // ni bloques intermedios ya entregados (evita duplicar la RAM que PDF.js ya gestiona).
+  const spans: Span[] = [];
+
+  const eliminarSpan = (span: Span) => {
+    const idx = spans.indexOf(span);
+    if (idx !== -1) spans.splice(idx, 1);
+  };
+
+  // Al abortar la carga, suelta referencias para permitir GC inmediato.
+  signal.addEventListener(
+    'abort',
+    () => {
+      spans.length = 0;
+      fullFileCache = null;
+    },
+    { once: true },
+  );
 
   const fetchRangeExact = async (begin: number, endExclusive: number): Promise<Uint8Array> => {
-    if (fullFileCache) return fullFileCache.subarray(begin, endExclusive);
+    if (fullFileCache) return fullFileCache.slice(begin, endExclusive);
 
     const clampedEnd = Math.min(endExclusive, total);
     const expectedLen = clampedEnd - begin;
@@ -178,7 +199,8 @@ export async function prepararCargaPdf(
             );
           }
           fullFileCache = bytes;
-          return bytes.subarray(begin, clampedEnd);
+          spans.length = 0;
+          return bytes.slice(begin, clampedEnd);
         }
 
         if (res.status !== 206) {
@@ -217,14 +239,27 @@ export async function prepararCargaPdf(
     throw lastError;
   };
 
-  const registrarSpan = (start: number, end: number): Span => {
+  const registrarSpan = (start: number, end: number, retain: boolean): Span => {
     const promise = fetchRangeExact(start, end);
     // Evita rechazo no capturado si el span pre-descargado falla antes de solicitarse.
     promise.catch(() => undefined);
-    const span: Span = { start, end, promise };
+    const span: Span = { start, end, promise, retain, consumedBytes: 0 };
     spans.push(span);
+    if (!retain) {
+      // Los rangos bajo demanda solo se conservan mientras están en vuelo para
+      // coalescer peticiones concurrentes; al terminar se liberan de `spans`.
+      promise.then(
+        () => eliminarSpan(span),
+        () => eliminarSpan(span),
+      );
+    }
     return span;
   };
+
+  // Si el servidor devolvió el primer bloque más corto de lo pedido, no lo entregamos
+  // como initialData alineado: PDF.js pediría de nuevo desde 0. Solo usamos initialData
+  // cuando coincide con el bloque pedido (caso normal en R2/Cloudflare).
+  const initialComplete = headBytes.byteLength === Math.min(chunkSize, total);
 
   // Pre-descarga en paralelo mientras el worker compila e inicializa:
   // - PDF pequeño (<= 2 * chunkSize): el resto del archivo en una sola petición.
@@ -237,61 +272,72 @@ export async function prepararCargaPdf(
   const tailStart = total <= chunkSize * 2 ? headBytes.byteLength : alignedTailStart;
 
   if (tailStart < total) {
-    registrarSpan(tailStart, total);
+    registrarSpan(tailStart, total, true);
   }
 
   /**
-   * Resuelve `[begin, clampedEnd)` combinando tramos ya descargados o en vuelo
+   * Extrae `[sliceStart, sliceStart + sliceLen)` de un span retenido o en vuelo
+   * devolviendo siempre un buffer propio (`.slice()`) para que la transferencia de
+   * PDF.js al worker nunca vacíe un buffer compartido. Libera un span retenido en
+   * cuanto se hayan consumido todos sus bytes.
+   */
+  const leerDeSpan = async (span: Span, sliceStart: number, sliceLen: number): Promise<Uint8Array> => {
+    const bytes = await span.promise;
+    const expectedSpanLen = span.end - span.start;
+    if (bytes.byteLength !== expectedSpanLen) {
+      throw new Error(`Span inválido: ${bytes.byteLength} !== ${expectedSpanLen}`);
+    }
+    const copy = bytes.slice(sliceStart, sliceStart + sliceLen);
+    if (span.retain) {
+      span.consumedBytes += sliceLen;
+      if (span.consumedBytes >= expectedSpanLen) {
+        eliminarSpan(span);
+      }
+    }
+    return copy;
+  };
+
+  /**
+   * Resuelve `[begin, clampedEnd)` combinando tramos retenidos o en vuelo
    * (solapamiento completo o parcial) y pidiendo por red solo los huecos faltantes.
    */
   const obtenerTramo = async (begin: number, clampedEnd: number): Promise<Uint8Array> => {
-    if (fullFileCache) return fullFileCache.subarray(begin, clampedEnd);
+    if (fullFileCache) return fullFileCache.slice(begin, clampedEnd);
 
-    // Recoge tramos existentes que intersectan [begin, clampedEnd) ordenados por inicio.
     const intersecting = spans
       .filter((s) => s.end > begin && s.start < clampedEnd)
       .sort((a, b) => a.start - b.start);
 
-    // Camino rápido: un único tramo cubre el rango pedido entero.
     const exact = intersecting.find((s) => s.start <= begin && s.end >= clampedEnd);
     if (exact) {
-      const bytes = await exact.promise;
-      const offset = begin - exact.start;
-      return bytes.subarray(offset, offset + (clampedEnd - begin));
+      return leerDeSpan(exact, begin - exact.start, clampedEnd - begin);
     }
 
-    // Divide [begin, clampedEnd) en piezas cubiertas y huecos descubiertos.
-    const pieces: Array<{ start: number; end: number; promise: Promise<Uint8Array> }> = [];
+    const pieces: Array<Promise<Uint8Array>> = [];
     let cursor = begin;
 
     for (const s of intersecting) {
       if (s.end <= cursor) continue;
       if (s.start > cursor) {
         const gapEnd = Math.min(s.start, clampedEnd);
-        const gapSpan = registrarSpan(cursor, gapEnd);
-        pieces.push({ start: cursor, end: gapEnd, promise: gapSpan.promise });
+        const gapSpan = registrarSpan(cursor, gapEnd, false);
+        pieces.push(leerDeSpan(gapSpan, 0, gapEnd - cursor));
         cursor = gapEnd;
       }
       const coverEnd = Math.min(s.end, clampedEnd);
       if (coverEnd > cursor) {
-        const sliceStart = cursor - s.start;
-        const sliceLen = coverEnd - cursor;
-        pieces.push({
-          start: cursor,
-          end: coverEnd,
-          promise: s.promise.then((b) => b.subarray(sliceStart, sliceStart + sliceLen)),
-        });
+        pieces.push(leerDeSpan(s, cursor - s.start, coverEnd - cursor));
         cursor = coverEnd;
       }
       if (cursor >= clampedEnd) break;
     }
 
     if (cursor < clampedEnd) {
-      const gapSpan = registrarSpan(cursor, clampedEnd);
-      pieces.push({ start: cursor, end: clampedEnd, promise: gapSpan.promise });
+      const gapSpan = registrarSpan(cursor, clampedEnd, false);
+      pieces.push(leerDeSpan(gapSpan, 0, clampedEnd - cursor));
     }
 
-    const buffers = await Promise.all(pieces.map((p) => p.promise));
+    const buffers = await Promise.all(pieces);
     if (buffers.length === 1) return buffers[0];
 
     const out = new Uint8Array(clampedEnd - begin);
@@ -300,10 +346,25 @@ export async function prepararCargaPdf(
       out.set(b, pos);
       pos += b.byteLength;
     }
+    if (pos !== out.byteLength) {
+      throw new Error(`Ensamble incompleto: ${pos} !== ${out.byteLength}`);
+    }
     return out;
   };
 
-  const transport = new PDFDataRangeTransportCtor(total, headBytes, true);
+  // Si el primer 206 vino truncado respecto a chunkSize, guárdalo como span retenido
+  // y pasa initialData=null para que PDF.js pida el bloque 0 completo y se combine con el hueco.
+  if (!initialComplete) {
+    spans.push({
+      start: 0,
+      end: headBytes.byteLength,
+      promise: Promise.resolve(headBytes),
+      retain: true,
+      consumedBytes: 0,
+    });
+  }
+
+  const transport = new PDFDataRangeTransportCtor(total, initialComplete ? headBytes : null, true);
 
   transport.requestDataRange = (begin: number, end: number) => {
     const clampedEnd = Math.min(end, total);
